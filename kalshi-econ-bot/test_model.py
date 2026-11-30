@@ -71,6 +71,26 @@ def test_fee_rounds_up_to_cent():
     assert math.isclose(kalshi_fee(10, 0.5), 0.18)
 
 
+# ------------------------------------------------------------ event study
+
+def test_ladder_implied_mean_change():
+    from datetime import datetime, timedelta, timezone
+    from energy_event_study import Ladder
+
+    t0 = datetime(2026, 1, 5, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(hours=5)
+    lad = Ladder("2025-12", t0 + timedelta(days=10),
+                 {"A": 0.1, "B": 0.2, "C": 0.3, "D": 0.4})
+    # Every strike's probability rises by 10 points -> implied mean +0.04
+    # (4 strikes x 0.1 gap x 0.10).
+    for tk, p in {"A": 0.8, "B": 0.6, "C": 0.3, "D": 0.1}.items():
+        lad.add(tk, int(t0.timestamp()), p - 0.01, p + 0.01)
+        lad.add(tk, int(t1.timestamp()), p + 0.09, p + 0.11)
+    assert math.isclose(lad.d_mean(t0, t1), 0.04, abs_tol=1e-9)
+    # No change measured once the market has closed.
+    assert lad.d_mean(t0, t0 + timedelta(days=11)) is None
+
+
 if __name__ == "__main__":
     import sys
     failures = 0
