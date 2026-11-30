@@ -217,12 +217,14 @@ class Ladder:
             used += 1
         return total if used >= 3 else None
 
-    def atm(self, at: datetime) -> tuple[str, float, float] | None:
-        """Strike whose mid is closest to 0.5 at time ``at``."""
+    def atm(self, at: datetime, max_spread: float = 0.10) -> tuple[str, float, float] | None:
+        """Strike whose mid is closest to 0.5 at time ``at``, among strikes with
+        a real market (spread <= ``max_spread``). Without the filter, an empty
+        book (bid 0.01 / ask 0.99) has a mid of exactly 0.5 and gets picked."""
         best = None
         for tk in self.strikes:
             q = self.quote(tk, at)
-            if q is None:
+            if q is None or q[1] - q[0] > max_spread:
                 continue
             dist = abs((q[0] + q[1]) / 2 - 0.5)
             if best is None or dist < best[0]:
@@ -487,7 +489,7 @@ def trade_sim(ladders, energy):
             # Same trade at mids, to separate signal from spread cost.
             mid0, mid1 = (bid0 + ask0) / 2, (bid1 + ask1) / 2
             g = (mid1 - mid0) if r > 0 else (mid0 - mid1)
-            pnl.append((ref, v, g))
+            pnl.append((ref, v, g, ask0 - bid0, g - v))
     return cutoff, pnl
 
 
@@ -590,10 +592,15 @@ def run() -> str:
     ts = trade_sim(ladders, energy)
     if ts and ts[1]:
         cutoff, pnl = ts
-        net = boot_mean([(r, v) for r, v, _ in pnl])
-        gross = boot_mean([(r, g) for r, _, g in pnl])
+        net = boot_mean([(r, v) for r, v, *_ in pnl])
+        gross = boot_mean([(r, g) for r, _, g, *_ in pnl])
         L.append(f"Top-20% gasoline days in the reference month (|log return| >= {cutoff:.3f}): "
-                 f"buy the strike nearest 50% in the shock's direction at 3 p.m., exit next day at 3 p.m.\n")
+                 f"buy the strike nearest 50% (among strikes with spread <= 0.10) in the shock's "
+                 f"direction at 3 p.m., exit next day at 3 p.m. Median entry spread "
+                 f"{statistics.median(x[3] for x in pnl):.3f}; average round-trip cost (half-spreads + "
+                 f"fees) {statistics.fmean(x[4] for x in pnl):.3f}.\n")
+        L.append("*Correction: the first version of this check had no spread filter, so it often "
+                 "picked empty books whose mid happens to be 0.5 and overstated costs (~19c vs ~7c).*\n")
         L.append("| Measure | Mean per contract | 95% CI | Trades |")
         L.append("|---|---|---|---|")
         L.append(f"| Move at mid prices (signal only) | {gross[0]:+.4f} | [{gross[1]:+.4f}, {gross[2]:+.4f}] | {len(pnl)} |")

@@ -1,6 +1,6 @@
 # Energy and nowcast event study: do Kalshi CPI prices lag?
 
-*Generated 2026-11-30 22:21 UTC by `energy_event_study.py`. Releases 2022-01 to 2026-10; hourly Kalshi quotes; FRED daily energy.*
+*Generated 2026-11-30 22:35 UTC by `energy_event_study.py`. Releases 2022-01 to 2026-10; hourly Kalshi quotes; FRED daily energy.*
 
 Response variable: change in the market-implied expected CPI MoM print (percentage points). Energy slopes are scaled to **pp of implied CPI per +10% energy move**. CIs bootstrap whole releases.
 
@@ -79,12 +79,14 @@ Market response to nowcast changes by window (slope = fraction of the nowcast ch
 
 ## Tradability check (pre-specified)
 
-Top-20% gasoline days in the reference month (|log return| >= 0.029): buy the strike nearest 50% in the shock's direction at 3 p.m., exit next day at 3 p.m.
+Top-20% gasoline days in the reference month (|log return| >= 0.029): buy the strike nearest 50% (among strikes with spread <= 0.10) in the shock's direction at 3 p.m., exit next day at 3 p.m. Median entry spread 0.040; average round-trip cost (half-spreads + fees) 0.078.
+
+*Correction: the first version of this check had no spread filter, so it often picked empty books whose mid happens to be 0.5 and overstated costs (~19c vs ~7c).*
 
 | Measure | Mean per contract | 95% CI | Trades |
 |---|---|---|---|
-| Move at mid prices (signal only) | +0.0159 | [+0.0043, +0.0279] | 228 |
-| Net: buy at ask, sell at bid, fees both legs | -0.1880 | [-0.2531, -0.1376] | 228 |
+| Move at mid prices (signal only) | +0.0100 | [-0.0037, +0.0257] | 206 |
+| Net: buy at ask, sell at bid, fees both legs | -0.0682 | [-0.0846, -0.0518] | 206 |
 
 ## Notes and limitations
 
