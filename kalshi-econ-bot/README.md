@@ -146,6 +146,36 @@ look at the last ~12 prints and count how often the MoM change was positive.
 That gives you a baseline to replace with something smarter (e.g. a consensus
 survey, a seasonal model, an LLM forecast).
 
+## CPI model: Bayesian nowcast update
+
+For `KXCPI` markets the historical distribution of seasonally adjusted CPI
+MoM prints is the **prior**, and the Cleveland Fed nowcast is a noisy
+**observation** of this month's print:
+
+```
+prior      N(mu_hist, sigma_hist^2)
+nowcast    N(true value, sigma_nc^2)        sigma_nc = nowcast error SD
+weight     w = (1/sigma_nc^2) / (1/sigma_hist^2 + 1/sigma_nc^2)
+posterior  mu = w * nowcast + (1 - w) * mu_hist
+           sigma = sqrt(1 / (1/sigma_hist^2 + 1/sigma_nc^2))
+```
+
+The weight comes from each source's accuracy instead of a fixed constant, and
+the posterior σ is narrower than the historical σ, so tail strikes aren't
+overpriced.
+
+`sigma_nc` is estimated from `data/nowcast_errors.csv` (columns
+`month,nowcast,actual`, MoM %, nowcast taken at a fixed horizon before
+release as published at the time). With fewer than 12 rows the bot falls
+back to `NOWCAST_ERROR_SD_DEFAULT` in `config.py`, a placeholder that
+should be calibrated.
+
+## Tests
+
+```bash
+python test_model.py
+```
+
 ## Caveats
 
 - This is an educational project. The naive estimator is not a real trading

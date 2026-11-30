@@ -83,10 +83,21 @@ TRUFLATION_NOWCAST_WEIGHT: float = 0.6
 # -2026-q2.csv``). Format: ``Label,CPI Inflation,Core CPI,PCE,Core PCE``.
 CLEVELAND_FED_CSV_DIR: Path = Path(__file__).resolve().parent.parent / "data"
 
-# Weight on the Cleveland Fed nowcast vs. historical BLS CPI distribution
-# when computing μ for KXCPI markets. Higher than Truflation's because the
-# nowcast is specifically designed to predict the BLS print.
-CPI_NOWCAST_WEIGHT: float = 0.7
+# Bayesian nowcast combination for KXCPI markets.
+#
+# Prior    : next CPI MoM ~ N(mu_hist, sigma_hist^2) from historical SA prints.
+# Evidence : nowcast      ~ N(true MoM, sigma_nc^2), sigma_nc = nowcast error SD.
+# Posterior: precision-weighted mean, variance 1/(1/sigma_hist^2 + 1/sigma_nc^2).
+#
+# sigma_nc should be estimated from past (nowcast, actual BLS print) pairs.
+# Drop a CSV at NOWCAST_ERRORS_CSV with columns ``month,nowcast,actual``
+# (both in MoM %, nowcast taken at a fixed horizon before release, as it was
+# published at the time). With >= NOWCAST_ERRORS_MIN_ROWS rows, sigma_nc and
+# the nowcast's mean bias are estimated from it; otherwise we fall back to
+# NOWCAST_ERROR_SD_DEFAULT, which is a PLACEHOLDER to be calibrated.
+NOWCAST_ERRORS_CSV: Path = Path(__file__).resolve().parent.parent / "data" / "nowcast_errors.csv"
+NOWCAST_ERRORS_MIN_ROWS: int = 12
+NOWCAST_ERROR_SD_DEFAULT: float = 0.15   # MoM percentage points (placeholder)
 
 # --- Strategy ----------------------------------------------------------------
 
@@ -120,6 +131,7 @@ MAX_POSITION_SIZE: float = 50.00        # dollars per trade
 KELLY_FRACTION: float = 0.25            # quarter Kelly for safety
 MAX_OPEN_TRADES: int = 10               # hard cap on concurrent positions
 MAX_NEW_TRADES_PER_LOOP: int = 3        # only take the top-N fresh signals each loop
+KALSHI_FEE_RATE: float = 0.07           # fee = rate * C * P * (1 - P), rounded up to the cent
 
 # --- Paths -------------------------------------------------------------------
 

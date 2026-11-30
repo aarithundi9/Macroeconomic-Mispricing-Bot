@@ -11,6 +11,7 @@ import abc
 import json
 import re
 import sqlite3
+import statistics
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -188,7 +189,9 @@ class BLSSource(BaseEconSource):
 
     # Series IDs — public, well-known BLS identifiers.
     SERIES = {
-        "cpi":          "CUUR0000SA0",  # CPI-U, all items, NSA
+        # Seasonally adjusted: Kalshi's KXCPI settles on the headline SA MoM
+        # change. The NSA series (CUUR0000SA0) mixes in seasonal swings.
+        "cpi":          "CUSR0000SA0",  # CPI-U, all items, SA
         "unemployment": "LNS14000000",  # civilian unemployment rate
         "payrolls":     "CES0000000001",  # total nonfarm employment, thousands
     }
@@ -747,16 +750,48 @@ class EconPipeline:
             "ORDER BY fetched_at DESC LIMIT 1"
         ).fetchone()
         if row:
-            # Quarterly annualized → monthly: divide by 12 (rough but works
-            # because the quarterly figure is itself constructed from the
-            # implied monthly run rate of inflation).
-            return (float(row["value"]) / 12.0, str(row["period"]))
+            # Quarterly annualized → implied monthly rate, de-compounded:
+            # (1 + a)^(1/12) - 1. Note this is the quarter's run rate, not a
+            # true single-month nowcast; Cleveland Fed's MoM file would be a
+            # closer match to KXCPI.
+            annualized = float(row["value"]) / 100.0
+            monthly_pct = ((1.0 + annualized) ** (1.0 / 12.0) - 1.0) * 100.0
+            return (monthly_pct, str(row["period"]))
 
         tru = self.truflation_nowcast()
         if tru is not None:
             yoy, as_of = tru
             return (yoy / 12.0, as_of)
         return None
+
+    def nowcast_error_stats(self) -> tuple[float, float, int, str]:
+        """Return ``(error_sd, mean_bias, n, source)`` for the CPI nowcast.
+
+        Errors are ``actual - nowcast`` in MoM percentage points, read from
+        ``config.NOWCAST_ERRORS_CSV``. ``mean_bias`` is added to the nowcast
+        to correct systematic under/over-prediction. Falls back to the config
+        placeholder SD (and zero bias) when there isn't enough history.
+        """
+        import csv as _csv
+
+        path = config.NOWCAST_ERRORS_CSV
+        errors: list[float] = []
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8", newline="") as fh:
+                    for row in _csv.DictReader(fh):
+                        try:
+                            errors.append(float(row["actual"]) - float(row["nowcast"]))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+            except OSError as exc:
+                log.warning("Could not read %s: %s", path, exc)
+
+        if len(errors) >= config.NOWCAST_ERRORS_MIN_ROWS:
+            sd = statistics.stdev(errors)
+            if sd > 1e-9:
+                return sd, statistics.fmean(errors), len(errors), "empirical"
+        return config.NOWCAST_ERROR_SD_DEFAULT, 0.0, len(errors), "default"
 
     def strike_history(self, category: str, limit: int = 60) -> list[float]:
         """Return ``limit`` samples from the next-period predictive distribution

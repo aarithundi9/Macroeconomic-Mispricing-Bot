@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import statistics
 from dataclasses import dataclass
 from datetime import datetime
@@ -50,29 +51,44 @@ class Trade:
     pnl: float | None
 
 
+def _side_terms(snap: "Snapshot") -> tuple[float, float]:
+    """Return ``(side_price, p_win)`` for the side the snapshot buys.
+
+    Snapshots store the YES price and our P(YES). Buying NO costs
+    ``1 - yes_price`` and wins with probability ``1 - P(YES)``.
+    """
+    if snap.action == "buy_yes":
+        return snap.market_price, snap.our_probability
+    return 1.0 - snap.market_price, 1.0 - snap.our_probability
+
+
 def _kelly_contracts(
     bankroll: float,
-    our_p: float,
-    market_p: float,
-    edge: float,
+    p_win: float,
+    side_price: float,
     max_per_trade: float = config.MAX_POSITION_SIZE,
 ) -> int:
-    """Return Kelly-optimal contract count.
+    """Return fractional-Kelly contract count for buying one side.
 
-    Kelly fraction = f / b where f = edge, b = odds payout.
-    For binary markets at price p, winning a YES share pays 1-p.
-    Quarter-Kelly for safety: multiply by 0.25.
+    For a binary contract bought at ``side_price`` that pays $1, net odds are
+    ``b = (1 - price) / price`` and full Kelly is ``f = (p*b - (1-p)) / b``,
+    which simplifies to ``(p - price) / (1 - price)``. We scale by
+    ``config.KELLY_FRACTION`` and cap the dollar size.
     """
-    if edge <= 0:
+    if not (0.0 < side_price < 1.0):
         return 0
-    # For YES position at price p, upside/downside = (1-p) / p
-    odds_ratio = (1.0 - market_p) / market_p if market_p > 0 else 1.0
-    kelly_frac = (our_p * odds_ratio - (1.0 - our_p)) / odds_ratio
-    kelly_frac = max(0.0, kelly_frac) * config.KELLY_FRACTION
-    # Dollar position
-    position_size = min(kelly_frac * bankroll, max_per_trade)
-    # Convert to contracts (each contract costs the entry price)
-    return max(0, int(position_size / market_p))
+    kelly_frac = (p_win - side_price) / (1.0 - side_price)
+    if kelly_frac <= 0:
+        return 0
+    position_size = min(kelly_frac * config.KELLY_FRACTION * bankroll, max_per_trade)
+    return max(0, int(position_size / side_price))
+
+
+def kalshi_fee(contracts: int, price: float, rate: float = config.KALSHI_FEE_RATE) -> float:
+    """Kalshi trading fee: ``rate * C * P * (1 - P)``, rounded up to the cent."""
+    if contracts <= 0 or rate <= 0:
+        return 0.0
+    return math.ceil(rate * contracts * price * (1.0 - price) * 100.0 - 1e-9) / 100.0
 
 
 def load_snapshots(path: Path) -> list[Snapshot]:
@@ -98,20 +114,27 @@ def load_snapshots(path: Path) -> list[Snapshot]:
     return snapshots
 
 
+_SETTLED_STATUSES = ("settled", "finalized", "determined", "closed", "resolved")
+
+
 def fetch_settled_outcomes(
     kalshi: KalshiClient,
     tickers: set[str],
 ) -> dict[str, dict[str, Any]]:
-    """Fetch settled markets from Kalshi API, keyed by ticker."""
+    """Fetch settled markets from Kalshi API, keyed by ticker.
+
+    ``GET /markets/{ticker}`` wraps the payload as ``{"market": {...}}``.
+    """
     outcomes = {}
     for ticker in tickers:
         try:
-            market = kalshi.get_market(ticker)
-            if market.get("status") == "settled":
+            resp = kalshi.get_market(ticker)
+            market = resp.get("market", resp)
+            status = (market.get("status") or "").lower()
+            if status in _SETTLED_STATUSES and extract_settlement_price(market) is not None:
                 outcomes[ticker] = market
             else:
-                log.debug("Market %s not yet settled (status=%s)",
-                         ticker, market.get("status"))
+                log.debug("Market %s not yet settled (status=%s)", ticker, status)
         except Exception as exc:
             log.warning("Failed to fetch %s: %s", ticker, exc)
     log.info("Fetched outcomes for %d settled markets", len(outcomes))
@@ -119,13 +142,16 @@ def fetch_settled_outcomes(
 
 
 def extract_settlement_price(market: dict[str, Any]) -> float | None:
-    """Extract the settlement price from a Kalshi market."""
-    # Settled markets have a resolution field indicating YES or NO.
-    resolution = market.get("resolution")
-    if resolution is None:
-        return None
-    # YES settled to 1.0, NO settled to 0.0
-    return 1.0 if resolution == "yes" else 0.0
+    """Return 1.0 if the market settled YES, 0.0 if NO, else ``None``.
+
+    Kalshi reports the winning side in the ``result`` field.
+    """
+    result = (market.get("result") or "").lower()
+    if result == "yes":
+        return 1.0
+    if result == "no":
+        return 0.0
+    return None
 
 
 def backtest(
@@ -133,6 +159,7 @@ def backtest(
     outcomes: dict[str, dict[str, Any]],
     edge_threshold: float = config.EDGE_THRESHOLD,
     initial_bankroll: float = config.STARTING_BANKROLL,
+    include_fees: bool = True,
 ) -> dict[str, Any]:
     """Simulate trades from snapshots against outcomes.
 
@@ -141,59 +168,51 @@ def backtest(
     trades: list[Trade] = []
     bankroll = initial_bankroll
     cumulative_pnl = 0.0
-    daily_pnls = []  # for Sharpe calc
+    total_fees = 0.0
+    trade_pnls: list[float] = []
     running_balance = [initial_bankroll]
 
-    for snap in snapshots:
-        # Only trade if edge clears threshold
+    # The bot logs a snapshot of every flagged market on every loop, so the
+    # same contract appears many times. Trading each snapshot would count one
+    # bet as many independent ones. Take only the first qualifying snapshot
+    # per contract, processed in time order.
+    seen: set[str] = set()
+    for snap in sorted(snapshots, key=lambda s: s.timestamp):
+        if snap.market_ticker in seen:
+            continue
         if snap.edge < edge_threshold:
             continue
-
-        # Can't trade if outcome not yet available
         if snap.market_ticker not in outcomes:
             continue
-
-        market = outcomes[snap.market_ticker]
-        settlement_price = extract_settlement_price(market)
+        settlement_price = extract_settlement_price(outcomes[snap.market_ticker])
         if settlement_price is None:
             continue
 
-        # Simulate entry
-        contracts = _kelly_contracts(
-            bankroll, snap.our_probability, snap.market_price, snap.edge
-        )
+        side_price, p_win = _side_terms(snap)
+        contracts = _kelly_contracts(bankroll, p_win, side_price)
         if contracts <= 0:
             continue
+        seen.add(snap.market_ticker)
 
-        # Determine if we win/lose
-        we_bought_yes = snap.action == "buy_yes"
-        settlement_was_yes = settlement_price == 1.0
-
-        if we_bought_yes and settlement_was_yes:
-            # Bought YES, YES won: profit
-            pnl = contracts * (1.0 - snap.market_price)
-        elif we_bought_yes and not settlement_was_yes:
-            # Bought YES, NO won: loss
-            pnl = -contracts * snap.market_price
-        elif not we_bought_yes and settlement_was_yes:
-            # Bought NO, YES won: loss
-            pnl = -contracts * (1.0 - snap.market_price)
-        else:
-            # Bought NO, NO won: profit
-            pnl = contracts * snap.market_price
+        settled_yes = settlement_price == 1.0
+        won = settled_yes if snap.action == "buy_yes" else not settled_yes
+        gross = contracts * ((1.0 - side_price) if won else -side_price)
+        fee = kalshi_fee(contracts, side_price) if include_fees else 0.0
+        pnl = gross - fee
 
         bankroll += pnl
         cumulative_pnl += pnl
-        daily_pnls.append(pnl)
+        total_fees += fee
+        trade_pnls.append(pnl)
         running_balance.append(bankroll)
 
         trades.append(Trade(
             ticker=snap.market_ticker,
-            entry_price=snap.market_price,
+            entry_price=side_price,
             our_probability=snap.our_probability,
             edge_at_entry=snap.edge,
             contracts=contracts,
-            exit_price=settlement_price,
+            exit_price=1.0 if won else 0.0,
             pnl=pnl,
         ))
 
@@ -201,13 +220,14 @@ def backtest(
     num_winning = sum(1 for t in trades if t.pnl is not None and t.pnl > 0)
     hit_rate = num_winning / len(trades) if trades else 0.0
 
+    # Per-trade Sharpe (mean / stdev of trade PnL). Not annualized: trades
+    # are irregular and clustered around release dates, so sqrt(250) scaling
+    # would be meaningless.
     sharpe = 0.0
-    if len(daily_pnls) > 1:
-        mean_pnl = statistics.fmean(daily_pnls)
-        stdev_pnl = statistics.stdev(daily_pnls)
+    if len(trade_pnls) > 1:
+        stdev_pnl = statistics.stdev(trade_pnls)
         if stdev_pnl > 0:
-            # Annualize: ~250 trading days
-            sharpe = (mean_pnl / stdev_pnl) * (250 ** 0.5)
+            sharpe = statistics.fmean(trade_pnls) / stdev_pnl
 
     max_drawdown = 0.0
     if running_balance:
@@ -222,9 +242,10 @@ def backtest(
         "num_winning": num_winning,
         "hit_rate": hit_rate,
         "cumulative_pnl": cumulative_pnl,
+        "total_fees": total_fees,
         "final_bankroll": bankroll,
         "roi": (bankroll - initial_bankroll) / initial_bankroll,
-        "sharpe_ratio": sharpe,
+        "sharpe_ratio": sharpe,  # per trade, not annualized
         "max_drawdown": max_drawdown,
         "trades": trades,
     }
@@ -250,6 +271,11 @@ def main() -> int:
         type=float,
         default=config.STARTING_BANKROLL,
         help="Starting cash",
+    )
+    parser.add_argument(
+        "--no-fees",
+        action="store_true",
+        help="Ignore Kalshi trading fees",
     )
     args = parser.parse_args()
 
@@ -280,6 +306,7 @@ def main() -> int:
         outcomes,
         edge_threshold=args.edge_threshold,
         initial_bankroll=args.initial_bankroll,
+        include_fees=not args.no_fees,
     )
 
     # Print results
@@ -289,7 +316,8 @@ def main() -> int:
     print(f"Cumulative PnL:           ${results['cumulative_pnl']:.2f}")
     print(f"Final bankroll:           ${results['final_bankroll']:.2f}")
     print(f"ROI:                      {results['roi']:.2%}")
-    print(f"Sharpe ratio (annualized): {results['sharpe_ratio']:.2f}")
+    print(f"Fees paid:                ${results['total_fees']:.2f}")
+    print(f"Sharpe (per trade):       {results['sharpe_ratio']:.2f}")
     print(f"Max drawdown:             {results['max_drawdown']:.2%}")
     print()
 

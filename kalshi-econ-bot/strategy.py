@@ -126,11 +126,40 @@ def _normal_cdf(z: float) -> float:
     return statistics.NormalDist().cdf(z)
 
 
+def bayesian_normal_update(
+    prior_mu: float,
+    prior_sigma: float,
+    obs: float,
+    obs_sigma: float,
+) -> tuple[float, float, float]:
+    """Combine a normal prior with a noisy normal observation.
+
+    Prior       : X ~ N(prior_mu, prior_sigma^2)
+    Observation : obs = X + e,  e ~ N(0, obs_sigma^2)
+
+    Each source is weighted by its precision (1 / variance), so the more
+    accurate source automatically gets more weight. The posterior is always
+    narrower than either input.
+
+    Returns ``(post_mu, post_sigma, weight_on_obs)``.
+    """
+    if prior_sigma <= 0 or obs_sigma <= 0:
+        raise ValueError("sigmas must be positive")
+    prior_prec = 1.0 / prior_sigma ** 2
+    obs_prec = 1.0 / obs_sigma ** 2
+    post_prec = prior_prec + obs_prec
+    w_obs = obs_prec / post_prec
+    post_mu = w_obs * obs + (1.0 - w_obs) * prior_mu
+    post_sigma = (1.0 / post_prec) ** 0.5
+    return post_mu, post_sigma, w_obs
+
+
 def strike_probability(
     history: list[float],
     strike: Strike,
     mu_override: float | None = None,
     sigma_scale: float = 1.0,
+    sigma_override: float | None = None,
 ) -> tuple[float, int, float, float] | None:
     """Return ``(probability, sample_size, mu, sigma)`` that history fits the strike.
 
@@ -143,13 +172,16 @@ def strike_probability(
 
     ``sigma_scale``: multiplier on the fitted σ (used for KXTRUFCPI, where the
     current reading is nearly dispositive so we tighten the distribution).
+
+    ``sigma_override``: use this σ directly (e.g. a Bayesian posterior σ)
+    instead of the historical one. ``sigma_scale`` still applies.
     """
     n = len(history)
     if n < 6:
         return None
     mu = statistics.fmean(history) if mu_override is None else mu_override
-    sigma_hist = statistics.pstdev(history) if n < 2 else statistics.stdev(history)
-    sigma = sigma_hist * sigma_scale
+    sigma_base = statistics.stdev(history) if sigma_override is None else sigma_override
+    sigma = sigma_base * sigma_scale
     if sigma <= 1e-9:
         return None
 
@@ -250,17 +282,18 @@ def evaluate_market(
         history = pipeline.strike_history(category)
 
         # Real-time CPI nowcast integration:
-        # - KXCPI (BLS) → blend historical μ toward the Cleveland Fed MoM
-        #   nowcast (or Truflation as fallback). The nowcast has ~0.9
-        #   correlation with the BLS print, so weighting it heavily makes
-        #   the model responsive to current-month inflation pressure rather
-        #   than purely backward-looking.
+        # - KXCPI (BLS) → Bayesian update. Prior = historical distribution of
+        #   SA CPI MoM prints; evidence = the nowcast with its own error SD.
+        #   Weights come from relative precision, not a hand-picked constant,
+        #   and the posterior σ is narrower than the historical σ.
         # - KXTRUFCPI settles on Truflation directly → center μ on the live
         #   reading and tighten σ since the value is nearly known.
         # - Other categories → unaffected.
         mu_override: float | None = None
+        sigma_override: float | None = None
         sigma_scale = 1.0
         nowcast = None
+        bayes_tag = ""
         if category == "cpi":
             nowcast = pipeline.cpi_nowcast_mom()
         elif category == "truflation_cpi":
@@ -270,14 +303,24 @@ def evaluate_market(
             if category == "truflation_cpi":
                 mu_override = nc_value
                 sigma_scale = 0.3
-            elif category == "cpi":
-                w = config.CPI_NOWCAST_WEIGHT
-                hist_mu = statistics.fmean(history) if history else nc_value
-                mu_override = w * nc_value + (1.0 - w) * hist_mu
+            elif category == "cpi" and len(history) >= 6:
+                nc_sd, nc_bias, nc_n, nc_src = pipeline.nowcast_error_stats()
+                prior_mu = statistics.fmean(history)
+                prior_sd = statistics.stdev(history)
+                if prior_sd > 1e-9:
+                    mu_override, sigma_override, w_nc = bayesian_normal_update(
+                        prior_mu, prior_sd, nc_value + nc_bias, nc_sd,
+                    )
+                    bayes_tag = (
+                        f" [bayes: prior={prior_mu:.3f}±{prior_sd:.3f}, "
+                        f"nowcast={nc_value + nc_bias:.3f}±{nc_sd:.3f} "
+                        f"({nc_src}, n_err={nc_n}), w_nowcast={w_nc:.2f}]"
+                    )
 
         result = strike_probability(history, strike,
                                     mu_override=mu_override,
-                                    sigma_scale=sigma_scale)
+                                    sigma_scale=sigma_scale,
+                                    sigma_override=sigma_override)
         if result is not None:
             our_p, n, mu, sigma = result
             confidence = _confidence_from_sample(n)
@@ -290,6 +333,7 @@ def evaluate_market(
                 f"strike={strike.type} {strike.floor}"
                 + (f"..{strike.cap}" if strike.cap is not None else "")
                 + nc_tag
+                + bayes_tag
             )
 
     if our_p is None:
