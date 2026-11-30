@@ -305,6 +305,52 @@ def boot_mean(obs: list[tuple[str, float]], n: int = 2000, seed: int = 9):
     return statistics.fmean(v for _, v in obs), stats[int(0.025 * n)], stats[int(0.975 * n)]
 
 
+def ols2(pts: list[tuple[float, float, float]]) -> float:
+    """Coefficient on x1 in y = a + b1*x1 + b2*x2 (pts = [(x1, x2, y)])."""
+    n = len(pts)
+    m1 = sum(p[0] for p in pts) / n
+    m2 = sum(p[1] for p in pts) / n
+    my = sum(p[2] for p in pts) / n
+    s11 = sum((p[0] - m1) ** 2 for p in pts)
+    s22 = sum((p[1] - m2) ** 2 for p in pts)
+    s12 = sum((p[0] - m1) * (p[1] - m2) for p in pts)
+    s1y = sum((p[0] - m1) * (p[2] - my) for p in pts)
+    s2y = sum((p[1] - m2) * (p[2] - my) for p in pts)
+    det = s11 * s22 - s12 ** 2
+    return (s22 * s1y - s12 * s2y) / det if det else float("nan")
+
+
+def boot_ols2(obs, n: int = 2000, seed: int = 6):
+    """obs = [(release, x1, x2, y)] -> (b1, lo, hi, n_obs, n_releases)."""
+    g = defaultdict(list)
+    for ref, x1, x2, y in obs:
+        g[ref].append((x1, x2, y))
+    keys = list(g)
+    point = ols2([p for k in keys for p in g[k]])
+    rng = random.Random(seed)
+    stats = sorted(ols2([p for _ in keys for p in g[rng.choice(keys)]]) for _ in range(n))
+    return point, stats[int(0.025 * n)], stats[int(0.975 * n)], len(obs), len(keys)
+
+
+def energy_obs_controlled(ladders, energy, name):
+    """Drift window with the next day's own return as a control."""
+    series = energy[name]
+    out = []
+    for i in range(1, len(series) - 3):
+        (d_prev, p_prev), (d, p), (d_next, p_next) = series[i - 1], series[i], series[i + 1]
+        if min(p, p_prev, p_next) <= 0:
+            continue
+        r, r_next = math.log(p / p_prev), math.log(p_next / p)
+        t0, t1 = at_et(d, ENERGY_PUBLIC), at_et(d_next, ENERGY_PUBLIC)
+        for ref, lad in ladders.items():
+            if not in_ref_month(d, ref):
+                continue
+            dm = lad.d_mean(t0, t1)
+            if dm is not None:
+                out.append((ref, r, r_next, dm))
+    return out
+
+
 def fee(price: float) -> float:
     return FEE_RATE * price * (1 - price)
 
@@ -483,6 +529,19 @@ def run() -> str:
     L.append("\nA positive, significant slope would mean the market keeps moving in the shock's "
              "direction after the information is public (a lag). H2 is a fraction: +0.20 would mean "
              "20% of a nowcast move is priced only on the following day.\n")
+
+    L.append("### Robustness: control for the next day's own energy move (added after seeing results)\n")
+    L.append("The drift window (3 p.m. day d -> 3 p.m. day d+1) also contains day d+1's energy move. "
+             "If energy moves are autocorrelated, H1 could reflect that instead of a lag. "
+             "Coefficient on day-d return, controlling for the day-(d+1) return:\n")
+    L.append("| Signal | Drift slope, controlled (pp per +10%) | 95% CI | Obs | Releases |")
+    L.append("|---|---|---|---|---|")
+    for name in ["gasoline_nyh", "wti", "heating_oil"]:
+        L.append(_row(name, boot_ols2(energy_obs_controlled(ladders, energy, name)), 0.1, " pp"))
+    s_g = energy["gasoline_nyh"]
+    r_g = [math.log(b / a) for (_, a), (_, b) in zip(s_g, s_g[1:]) if a > 0 and b > 0]
+    ac = statistics.correlation(r_g[:-1], r_g[1:])
+    L.append(f"\nDay-to-day autocorrelation of gasoline spot returns (full FRED history): {ac:+.3f}.\n")
 
     L.append("## Does the market respond at all? (same-window slopes)\n")
     L.append("| Signal | Slope (pp per +10%) | 95% CI | Obs | Releases |")
