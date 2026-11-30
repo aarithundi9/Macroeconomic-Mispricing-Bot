@@ -174,8 +174,15 @@ should be calibrated.
 
 ```bash
 python historical_backtest.py fetch   # Kalshi market history + FRED CPI -> data/
+python historical_backtest.py import-nowcasts <folder>   # optional, see below
 python historical_backtest.py run     # scores models -> results/
 ```
+
+To score the nowcast models, download the Cleveland Fed's monthly
+"Month-over-month" CSVs (one per reference month) into a folder and run
+`import-nowcasts` on it. They are combined into
+`data/cleveland_nowcast_daily.csv`, and the backtest uses the nowcast as
+published on the day before each price snapshot.
 
 For each settled monthly CPI release on Kalshi (2021 onward), every
 "Above X%" contract is priced 1 day and 7 days before release using only

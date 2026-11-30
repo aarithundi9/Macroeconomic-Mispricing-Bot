@@ -69,7 +69,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 MARKETS_CSV = DATA_DIR / "kalshi_cpi_markets.csv"
 CPI_CSV = DATA_DIR / "cpi_sa_fred.csv"
-NOWCAST_CSV = DATA_DIR / "cleveland_nowcast_history.csv"
+NOWCAST_CSV = DATA_DIR / "cleveland_nowcast_daily.csv"
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL"
@@ -263,17 +263,76 @@ def pool(p_market: float, p_model: float, w: float = 0.5) -> float:
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def load_nowcasts() -> dict[str, float]:
+def import_nowcasts(src_dir: Path) -> None:
+    """Combine Cleveland Fed monthly MoM downloads into one daily CSV.
+
+    Each download (``Month-Over-MonthPercentChange-YYYY-M.csv``) holds the
+    daily nowcast history for one reference month. ``Label`` is the nowcast
+    date as MM/DD; dates run past the reference month (until BLS releases the
+    number), so the year rolls over when the month number drops. Rows where
+    the CPI column is blank (after the release) are dropped.
+    """
+    out: dict[tuple[str, str], dict] = {}
+    for path in sorted(src_dir.glob("*.csv")):
+        m = re.search(r"-(\d{4})-(\d{1,2})(?: \(\d+\))?\.csv$", path.name)
+        if not m:
+            print(f"  skipping {path.name} (unrecognised name)")
+            continue
+        year, month = int(m.group(1)), int(m.group(2))
+        ref = f"{year}-{month:02d}"
+        prev_month, cur_year = None, year
+        with path.open(encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                label = (row.get("Label") or "").strip()
+                cpi = (row.get("CPI Inflation") or "").strip()
+                if not re.fullmatch(r"\d{2}/\d{2}", label):
+                    continue
+                mm, dd = int(label[:2]), int(label[3:])
+                if prev_month is not None and mm < prev_month:
+                    cur_year += 1
+                prev_month = mm
+                if not cpi:
+                    continue
+                date = f"{cur_year}-{mm:02d}-{dd:02d}"
+                out[(ref, date)] = {
+                    "ref_month": ref, "date": date, "cpi": cpi,
+                    "core_cpi": (row.get("Core CPI Inflation") or "").strip(),
+                    "pce": (row.get("PCE Inflation") or "").strip(),
+                    "core_pce": (row.get("Core PCE Inflation") or "").strip(),
+                }
+    rows = [out[k] for k in sorted(out)]
+    with NOWCAST_CSV.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["ref_month", "date", "cpi", "core_cpi", "pce", "core_pce"])
+        w.writeheader()
+        w.writerows(rows)
+    refs = sorted({r["ref_month"] for r in rows})
+    print(f"Wrote {len(rows)} daily nowcasts for {len(refs)} months "
+          f"({refs[0]} to {refs[-1]}) to {NOWCAST_CSV}")
+
+
+def load_nowcasts() -> dict[str, list[tuple[str, float]]]:
+    """{ref_month: [(YYYY-MM-DD, CPI MoM nowcast %), ...]} sorted by date."""
     if not NOWCAST_CSV.exists():
         return {}
-    out = {}
+    out: dict[str, list[tuple[str, float]]] = defaultdict(list)
     with NOWCAST_CSV.open(encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             try:
-                out[row["month"].strip()[:7]] = float(row["nowcast_mom"])
+                out[row["ref_month"]].append((row["date"], float(row["cpi"])))
             except (KeyError, TypeError, ValueError):
                 continue
-    return out
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def nowcast_asof(series: list[tuple[str, float]], close: datetime, horizon: int) -> float | None:
+    """Latest nowcast published on a day strictly before the price snapshot
+    day (``close - horizon`` days), so nothing published later leaks in."""
+    cutoff = (close - timedelta(days=horizon)).date().isoformat()
+    vals = [v for d, v in series if d < cutoff]
+    return vals[-1] if vals else None
+
+
+NC_DIAG: dict[str, tuple[float, float, float, float, int]] = {}
 
 
 @dataclass
@@ -305,6 +364,15 @@ def build_contracts(horizon: int) -> tuple[list[Contract], list[str]]:
         if v is not None:
             printed[r["ref_month"]] = v
 
+    # Close time per release, and the nowcast as of the same horizon, so
+    # past nowcast errors are measured exactly the way they'd be used.
+    close_by_ref: dict[str, datetime] = {}
+    for r in raw_rows:
+        close_by_ref.setdefault(
+            r["ref_month"], datetime.fromisoformat(r["close_time"].replace("Z", "+00:00")))
+    nc_at_h = {ref: nowcast_asof(series, close_by_ref[ref], horizon)
+               for ref, series in nowcasts.items() if ref in close_by_ref}
+
     contracts: list[Contract] = []
     skipped = defaultdict(int)
     for r in raw_rows:
@@ -327,16 +395,26 @@ def build_contracts(horizon: int) -> tuple[list[Contract], list[str]]:
             "hist": p_above(mu, sd, x, rounded=False),
             "hist_rounded": p_above(mu, sd, x, rounded=True),
         }
-        if ref in nowcasts:
-            errs = [printed[m] - nowcasts[m] for m in sorted(nowcasts)
-                    if m < ref and m in printed]
-            nc_sd = statistics.stdev(errs) if len(errs) >= NOWCAST_ERR_MIN else NOWCAST_ERR_DEFAULT
-            bias = statistics.fmean(errs) if len(errs) >= NOWCAST_ERR_MIN else 0.0
-            prec_p, prec_n = 1 / sd ** 2, 1 / nc_sd ** 2
-            w = prec_n / (prec_p + prec_n)
-            post_mu = w * (nowcasts[ref] + bias) + (1 - w) * mu
-            post_sd = (1 / (prec_p + prec_n)) ** 0.5
-            probs["bayes"] = p_above(post_mu, post_sd, x, rounded=True)
+        nc = nc_at_h.get(ref)
+        if nc is not None:
+            # Expanding window: only releases that settled before this one.
+            errs = [printed[m] - nc_at_h[m] for m in sorted(nc_at_h)
+                    if m < ref and m in printed and nc_at_h[m] is not None]
+            if len(errs) >= NOWCAST_ERR_MIN:
+                nc_sd = statistics.stdev(errs)
+                bias = statistics.fmean(errs)
+                center = nc + bias
+                probs["nowcast"] = p_above(center, nc_sd, x, rounded=True)
+                prec_p, prec_n = 1 / sd ** 2, 1 / nc_sd ** 2
+                w = prec_n / (prec_p + prec_n)
+                post_mu = w * center + (1 - w) * mu
+                post_sd = (1 / (prec_p + prec_n)) ** 0.5
+                probs["bayes"] = p_above(post_mu, post_sd, x, rounded=True)
+                # Post-hoc ablation (added after seeing results): no bias term.
+                probs["nowcast_nobias"] = p_above(nc, nc_sd, x, rounded=True)
+                w0 = prec_n / (prec_p + prec_n)
+                probs["bayes_nobias"] = p_above(w0 * nc + (1 - w0) * mu, post_sd, x, rounded=True)
+                NC_DIAG.setdefault(ref, (nc, nc_sd, bias, w, len(errs)))
         mid = (bid + ask) / 2.0
         for name in list(probs):
             probs[f"pooled_{name}"] = pool(mid, probs[name])
@@ -473,28 +551,14 @@ def ladder_violations(contracts: list[Contract]) -> tuple[int, int, list[str]]:
 
 # =============================================================== report
 
-def run(horizon: int, out_dir: Path) -> str:
-    contracts, notes = build_contracts(horizon)
+def _accuracy_table(L: list[str], contracts: list[Contract], models: list[str]) -> None:
     groups = by_release(contracts)
-    models = [m for m in ("hist", "hist_rounded", "bayes") if contracts and m in contracts[0].probs]
-    pooled = [f"pooled_{m}" for m in models]
-    refs = sorted({c.ref for c in contracts})
-
-    L: list[str] = []
-    L.append(f"# CPI backtest: horizon {horizon} day(s) before release\n")
-    L.append(f"*Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by `historical_backtest.py`.*\n")
-    L.append(f"- Releases: **{len(groups)}** ({refs[0]} to {refs[-1]})" if refs else "- No data")
-    L.append(f"- Contracts scored: **{len(contracts)}** (\"Above X%\" strikes with a two-sided quote)")
-    L.append(f"- Skipped: {', '.join(notes) or 'none'}")
-    L.append(f"- Nowcast history: {'present' if 'bayes' in models else 'not provided, so the Bayesian model is not scored'}\n")
-
-    L.append("## Forecast accuracy (lower is better)\n")
     L.append("| Model | Brier | Log loss | Brier vs market (95% CI over releases) |")
     L.append("|---|---|---|---|")
     mb = statistics.fmean(brier(c.mid, c.outcome) for c in contracts)
     ml = statistics.fmean(logloss(c.mid, c.outcome) for c in contracts)
     L.append(f"| market mid | {mb:.4f} | {ml:.4f} | - |")
-    for m in models + pooled:
+    for m in models:
         b = statistics.fmean(brier(c.probs[m], c.outcome) for c in contracts)
         ll = statistics.fmean(logloss(c.probs[m], c.outcome) for c in contracts)
         d, lo, hi = bootstrap_diff(groups, m)
@@ -503,7 +567,8 @@ def run(horizon: int, out_dir: Path) -> str:
     L.append("\nNegative difference = model beats the market. The CI resamples whole releases, "
              "because all strikes in one release share a single outcome.\n")
 
-    L.append("## Calibration\n")
+
+def _calibration_tables(L: list[str], contracts: list[Contract], models: list[str]) -> None:
     for name, getp in [("market mid", lambda c: c.mid)] + [(m, (lambda mm: lambda c: c.probs[mm])(m)) for m in models]:
         L.append(f"**{name}**\n")
         L.append("| Predicted bin | Contracts | Avg predicted | Realized YES rate |")
@@ -512,22 +577,75 @@ def run(horizon: int, out_dir: Path) -> str:
             L.append(f"| {b} | {n} | {ap:.2f} | {rr:.2f} |")
         L.append("")
 
-    L.append("## Trading simulation\n")
+
+def _trading_table(L: list[str], contracts: list[Contract], models: list[str]) -> None:
     L.append(f"Buy YES at the ask / NO at 1 - bid when model edge vs that price exceeds the threshold; "
              f"quarter Kelly, ${MAX_POSITION:.0f} cap, ${BANKROLL:.0f} start, Kalshi fees, "
              f"spread <= {MAX_SPREAD:.2f}, one trade per contract.\n")
     L.append("| Model | Threshold | Trades | Releases | YES/NO | Hit rate | PnL | Return on $ staked | PnL 95% CI | Fees |")
     L.append("|---|---|---|---|---|---|---|---|---|---|")
-    sims = {}
     for m in models:
         for th in (0.05, 0.10):
             s = simulate(contracts, m, th)
-            sims[(m, th)] = s
             L.append(f"| {m} | {th:.2f} | {s['trades']} | {s['releases']} | "
                      f"{s['yes_trades']}/{s['trades'] - s['yes_trades']} | {s['hit_rate']:.0%} | "
                      f"${s['pnl']:+.2f} | {s['return_on_staked']:+.1%} | "
                      f"[${s['pnl_ci'][0]:+.0f}, ${s['pnl_ci'][1]:+.0f}] | ${s['fees']:.2f} |")
     L.append("")
+
+
+def run(horizon: int, out_dir: Path) -> str:
+    NC_DIAG.clear()
+    contracts, notes = build_contracts(horizon)
+    groups = by_release(contracts)
+    base = ["hist", "hist_rounded"]
+    refs = sorted({c.ref for c in contracts})
+    nc_contracts = [c for c in contracts if "bayes" in c.probs]
+    nc_models = ["hist_rounded", "nowcast", "bayes", "pooled_nowcast", "pooled_bayes",
+                 "nowcast_nobias", "bayes_nobias"]
+
+    L: list[str] = []
+    L.append(f"# CPI backtest: horizon {horizon} day(s) before release\n")
+    L.append(f"*Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by `historical_backtest.py`.*\n")
+    L.append(f"- Releases: **{len(groups)}** ({refs[0]} to {refs[-1]})" if refs else "- No data")
+    L.append(f"- Contracts scored: **{len(contracts)}** (\"Above X%\" strikes with a two-sided quote)")
+    L.append(f"- Skipped: {', '.join(notes) or 'none'}")
+    nc_refs = sorted({c.ref for c in nc_contracts})
+    L.append(f"- Nowcast models scored on **{len(nc_refs)}** releases"
+             + (f" ({nc_refs[0]} to {nc_refs[-1]}), {len(nc_contracts)} contracts" if nc_refs else
+                " (no nowcast history with at least {NOWCAST_ERR_MIN} earlier releases)") + "\n")
+
+    L.append("Models: `hist` = normal fit to the last 36 CPI MoM changes; `hist_rounded` = same with "
+             "one-decimal settlement; `nowcast` = Cleveland Fed nowcast (as published before the price "
+             "snapshot) + historical bias, sigma = its past error SD at this horizon; `bayes` = "
+             "precision-weighted combination of `hist` and `nowcast`; `pooled_x` = 50/50 log-odds "
+             "average of the market price and model x.\n")
+
+    L.append("## 1. Full sample: history-only models\n")
+    _accuracy_table(L, contracts, base + [f"pooled_{m}" for m in base])
+    _calibration_tables(L, contracts, base)
+    L.append("### Trading simulation\n")
+    _trading_table(L, contracts, base)
+
+    if nc_contracts:
+        L.append("## 2. Nowcast models (same releases for every row)\n")
+        _accuracy_table(L, nc_contracts, nc_models)
+        L.append("`*_nobias` rows are a post-hoc ablation added after seeing the results "
+                 "(the bias estimated on 2023 had the opposite sign from 2024 on); treat them "
+                 "as diagnostics, not as a pre-registered model.\n")
+        _calibration_tables(L, nc_contracts, ["nowcast", "bayes"])
+        L.append("### Trading simulation\n")
+        _trading_table(L, nc_contracts, ["hist_rounded", "nowcast", "bayes"])
+        L.append("### Nowcast inputs per release\n")
+        L.append("| Release | Nowcast | Printed | Error SD used | Bias used | Weight on nowcast | Past errors |")
+        L.append("|---|---|---|---|---|---|---|")
+        printed = {c.ref: c.printed for c in nc_contracts}
+        for ref in sorted(NC_DIAG):
+            if ref not in printed:
+                continue
+            nc, sd, bias, w, n = NC_DIAG[ref]
+            L.append(f"| {ref} | {nc:.3f} | {printed[ref]} | {sd:.3f} | {bias:+.3f} | {w:.2f} | {n} |")
+        L.append("")
 
     hits, total, ex = ladder_violations(contracts)
     L.append("## Ladder consistency\n")
@@ -541,15 +659,16 @@ def run(horizon: int, out_dir: Path) -> str:
     L.append("- CPI history is FRED's current vintage (revised data and seasonal factors), not real-time vintages.")
     L.append("- Prices are daily candle closes; intraday moves around nowcast updates are not captured.")
     L.append("- About one release per month, so the effective sample is small; read the CIs, not the point estimates.")
-    L.append("- The 36-month window and thresholds were not tuned on this data.\n")
+    L.append("- The 36-month window, 12-release error warm-up and thresholds were not tuned on this data.\n")
 
     out_dir.mkdir(exist_ok=True)
+    all_models = base + ["nowcast", "bayes"]
     with (out_dir / f"cpi_backtest_contracts_{horizon}d.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["event", "ref_month", "ticker", "strike", "outcome", "bid", "ask", "mid", "printed"] + models + pooled)
+        w.writerow(["event", "ref_month", "ticker", "strike", "outcome", "bid", "ask", "mid", "printed"] + all_models)
         for c in contracts:
             w.writerow([c.event, c.ref, c.ticker, c.strike, c.outcome, c.bid, c.ask, round(c.mid, 4),
-                        c.printed] + [round(c.probs[m], 4) for m in models + pooled])
+                        c.printed] + [round(c.probs[m], 4) if m in c.probs else "" for m in all_models])
     report = "\n".join(L)
     (out_dir / f"cpi_backtest_{horizon}d.md").write_text(report, encoding="utf-8")
     return report
@@ -557,10 +676,15 @@ def run(horizon: int, out_dir: Path) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["fetch", "run"])
+    ap.add_argument("command", choices=["fetch", "import-nowcasts", "run"])
+    ap.add_argument("path", nargs="?", help="folder of Cleveland Fed CSVs (import-nowcasts)")
     args = ap.parse_args()
     if args.command == "fetch":
         fetch()
+    elif args.command == "import-nowcasts":
+        if not args.path:
+            ap.error("import-nowcasts needs the folder of downloaded CSVs")
+        import_nowcasts(Path(args.path))
     else:
         for h in HORIZONS_DAYS:
             print(run(h, RESULTS_DIR))
