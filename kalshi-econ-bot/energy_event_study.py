@@ -84,6 +84,7 @@ DATA_DIR = hb.DATA_DIR
 RESULTS_DIR = hb.RESULTS_DIR
 HOURLY_CSV = DATA_DIR / "kalshi_cpi_hourly.csv.gz"
 ENERGY_CSV = DATA_DIR / "energy_daily_fred.csv"
+CACHE_DIR = DATA_DIR / ".hourly_cache"     # gitignored
 
 ENERGY_SERIES = {
     "gasoline_nyh": "DGASNYH",     # NY Harbor conventional gasoline spot, $/gal
@@ -104,6 +105,11 @@ FEE_RATE = 0.07
 # =================================================================== fetch
 
 def fetch() -> None:
+    fetch_energy()
+    fetch_hourly()
+
+
+def fetch_energy() -> None:
     print("FRED energy series ...")
     series: dict[str, dict[str, float]] = {}
     for name, sid in ENERGY_SERIES.items():
@@ -125,31 +131,47 @@ def fetch() -> None:
             if d >= "2021-01-01":
                 w.writerow([d] + [series[n].get(d, "") for n in ENERGY_SERIES])
 
+
+
+def fetch_hourly() -> None:
     markets = [r for r in csv.DictReader(hb.MARKETS_CSV.open(encoding="utf-8"))
                if r["ref_month"] >= FIRST_RELEASE]
-    print(f"Kalshi hourly candles for {len(markets)} contracts ...")
+    # Per-contract cache so an interrupted download resumes where it stopped.
+    CACHE_DIR.mkdir(exist_ok=True)
+    print(f"Kalshi hourly candles for {len(markets)} contracts (cache: {CACHE_DIR}) ...")
+    for i, m in enumerate(markets):
+        out = CACHE_DIR / f"{m['ticker']}.csv"
+        if out.exists():
+            continue
+        close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00"))
+        start = int((close - timedelta(days=LOOKBACK_DAYS)).timestamp())
+        end = int(close.timestamp())
+        data = None
+        for path in (f"/historical/markets/{m['ticker']}/candlesticks",
+                     f"/series/KXCPI/markets/{m['ticker']}/candlesticks"):
+            data = hb._get(path, start_ts=start, end_ts=end, period_interval=60)
+            if data and data.get("candlesticks"):
+                break
+        rows = []
+        for c in (data or {}).get("candlesticks", []):
+            bid, ask = hb._px(c.get("yes_bid")), hb._px(c.get("yes_ask"))
+            if bid is not None and ask is not None:
+                rows.append((c["end_period_ts"], bid, ask))
+        tmp = out.with_suffix(".tmp")
+        with tmp.open("w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows(rows)
+        tmp.replace(out)
+        if (i + 1) % 25 == 0 or i == len(markets) - 1:
+            print(f"  [{i + 1}/{len(markets)}] {m['ticker']}: {len(rows)} hours", flush=True)
+
     with gzip.open(HOURLY_CSV, "wt", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["ticker", "ts", "bid", "ask"])
-        for i, m in enumerate(markets):
-            close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00"))
-            start = int((close - timedelta(days=LOOKBACK_DAYS)).timestamp())
-            end = int(close.timestamp())
-            data = None
-            for path in (f"/historical/markets/{m['ticker']}/candlesticks",
-                         f"/series/KXCPI/markets/{m['ticker']}/candlesticks"):
-                data = hb._get(path, start_ts=start, end_ts=end, period_interval=60)
-                if data and data.get("candlesticks"):
-                    break
-            n = 0
-            for c in (data or {}).get("candlesticks", []):
-                bid, ask = hb._px(c.get("yes_bid")), hb._px(c.get("yes_ask"))
-                if bid is None or ask is None:
-                    continue
-                w.writerow([m["ticker"], c["end_period_ts"], bid, ask])
-                n += 1
-            if (i + 1) % 25 == 0 or i == len(markets) - 1:
-                print(f"  [{i + 1}/{len(markets)}] {m['ticker']}: {n} hours")
+        for m in markets:
+            path = CACHE_DIR / f"{m['ticker']}.csv"
+            if path.exists():
+                for ts, bid, ask in csv.reader(path.open(encoding="utf-8")):
+                    w.writerow([m["ticker"], ts, bid, ask])
     print(f"Wrote {HOURLY_CSV}")
 
 
