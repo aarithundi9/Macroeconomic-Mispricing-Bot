@@ -242,6 +242,14 @@ def prior_for(ref: str, mom: dict[str, float]) -> tuple[float, float] | None:
     return statistics.fmean(hist), statistics.stdev(hist)
 
 
+def _printed_value(raw: str) -> float | None:
+    """Parse Kalshi's ``expiration_value`` ('0.4', '0.5%', '') to a float."""
+    try:
+        return float((raw or "").strip().rstrip("%"))
+    except ValueError:
+        return None
+
+
 def p_above(mu: float, sd: float, x: float, rounded: bool) -> float:
     threshold = x + 0.05 if rounded else x
     return 1.0 - N.cdf((threshold - mu) / sd)
@@ -293,11 +301,9 @@ def build_contracts(horizon: int) -> tuple[list[Contract], list[str]]:
     printed: dict[str, float] = {}
     raw_rows = list(csv.DictReader(MARKETS_CSV.open(encoding="utf-8")))
     for r in raw_rows:
-        if r["expiration_value"]:
-            try:
-                printed[r["ref_month"]] = float(r["expiration_value"])
-            except ValueError:
-                pass
+        v = _printed_value(r["expiration_value"])
+        if v is not None:
+            printed[r["ref_month"]] = v
 
     contracts: list[Contract] = []
     skipped = defaultdict(int)
