@@ -181,6 +181,30 @@ class BaseEconSource(abc.ABC):
 
 # ------------------------------------------------------------------ BLS
 
+FRED_GRAPH_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+
+def fred_csv(series_id: str, limit: int | None = None) -> list[tuple[str, float]]:
+    """Fetch a FRED series via the public graph CSV (no API key needed).
+
+    Returns ``[(YYYY-MM-DD, value), ...]`` oldest-first, skipping missing
+    values (FRED marks them as ``.``). Raises ``requests.RequestException``
+    on network failure.
+    """
+    resp = requests.get(FRED_GRAPH_CSV, params={"id": series_id}, timeout=20)
+    resp.raise_for_status()
+    rows: list[tuple[str, float]] = []
+    for line in resp.text.splitlines()[1:]:
+        parts = line.split(",")
+        if len(parts) != 2:
+            continue
+        try:
+            rows.append((parts[0], float(parts[1])))
+        except ValueError:
+            continue
+    return rows[-limit:] if limit else rows
+
+
 class BLSSource(BaseEconSource):
     """Bureau of Labor Statistics source for CPI, unemployment, and NFP."""
 
@@ -213,10 +237,16 @@ class BLSSource(BaseEconSource):
             resp.raise_for_status()
             data = resp.json()
         except requests.RequestException as exc:
-            log.error("BLS fetch failed: %s", exc)
-            return []
+            log.error("BLS fetch failed: %s; falling back to FRED", exc)
+            return self._fetch_from_fred()
 
         series_list = data.get("Results", {}).get("series", [])
+        if data.get("status") != "REQUEST_SUCCEEDED" or not series_list:
+            # Keyless BLS access has a small daily quota; FRED mirrors the
+            # same series, so use it rather than running on stale data.
+            log.warning("BLS returned no data (%s); falling back to FRED",
+                        "; ".join(data.get("message", [])) or data.get("status"))
+            return self._fetch_from_fred()
         for series in series_list:
             sid = series.get("seriesID")
             # Map BLS series ID back to our human-friendly name.
@@ -238,6 +268,34 @@ class BLSSource(BaseEconSource):
             self.store_observations(label, [o for o in observations if o["series"] == label])
 
         log.info("BLS: fetched %d observations", len(observations))
+        return observations
+
+    # FRED mirrors of the BLS series (same definitions, same units except
+    # payrolls, which FRED also reports in thousands).
+    FRED_MIRRORS = {
+        "cpi":          "CPIAUCSL",   # = CUSR0000SA0, CPI-U all items SA
+        "unemployment": "UNRATE",     # = LNS14000000
+        "payrolls":     "PAYEMS",     # = CES0000000001, thousands
+    }
+
+    def _fetch_from_fred(self) -> list[dict[str, Any]]:
+        """Pull the BLS series from FRED's keyless CSV, stored under ``bls``
+        with BLS-style ``YYYY-MM`` periods so downstream code is unchanged."""
+        observations: list[dict[str, Any]] = []
+        for label, fred_id in self.FRED_MIRRORS.items():
+            try:
+                rows = fred_csv(fred_id, limit=36)
+            except requests.RequestException as exc:
+                log.error("FRED fallback failed for %s: %s", label, exc)
+                continue
+            obs = [{
+                "series": label, "period": date[:7],
+                "value": value * 1000 if label == "payrolls" else value,
+                "raw": {"source": "fred", "id": fred_id, "date": date},
+            } for date, value in rows]
+            self.store_observations(label, obs)
+            observations.extend(obs)
+        log.info("BLS (via FRED): fetched %d observations", len(observations))
         return observations
 
     def estimate(self) -> list[EconEstimate]:
@@ -286,8 +344,8 @@ class FREDSource(BaseEconSource):
     def fetch(self) -> list[dict[str, Any]]:
         """Fetch observations for each FRED series we care about."""
         if not config.FRED_API_KEY:
-            log.warning("FRED_API_KEY missing; skipping FRED fetch.")
-            return []
+            log.info("FRED_API_KEY not set; using FRED's keyless CSV endpoint.")
+            return self._fetch_keyless()
 
         observations: list[dict[str, Any]] = []
         for label, sid in self.SERIES.items():
@@ -320,6 +378,21 @@ class FREDSource(BaseEconSource):
             observations.extend(series_obs)
 
         log.info("FRED: fetched %d observations", len(observations))
+        return observations
+
+    def _fetch_keyless(self) -> list[dict[str, Any]]:
+        observations: list[dict[str, Any]] = []
+        for label, sid in self.SERIES.items():
+            try:
+                rows = fred_csv(sid, limit=36)
+            except requests.RequestException as exc:
+                log.error("FRED CSV fetch failed for %s: %s", label, exc)
+                continue
+            obs = [{"series": label, "period": date, "value": value,
+                    "raw": {"id": sid, "date": date}} for date, value in rows]
+            self.store_observations(label, obs)
+            observations.extend(obs)
+        log.info("FRED (keyless): fetched %d observations", len(observations))
         return observations
 
     def estimate(self) -> list[EconEstimate]:

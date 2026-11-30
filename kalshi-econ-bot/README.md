@@ -170,6 +170,28 @@ release as published at the time). With fewer than 12 rows the bot falls
 back to `NOWCAST_ERROR_SD_DEFAULT` in `config.py`, a placeholder that
 should be calibrated.
 
+## Historical backtest (every settled Kalshi CPI release)
+
+```bash
+python historical_backtest.py fetch   # Kalshi market history + FRED CPI -> data/
+python historical_backtest.py run     # scores models -> results/
+```
+
+For each settled monthly CPI release on Kalshi (2021 onward), every
+"Above X%" contract is priced 1 day and 7 days before release using only
+data available at that time. Models are compared with the market's bid/ask
+mid on Brier score and log loss, with 95% confidence intervals from
+bootstrapping over releases. A trading simulation buys at the ask and sells
+at the bid, with Kelly sizing and Kalshi fees. The report also counts strike
+ladders that violate no-arbitrage. No API keys are needed.
+
+## Data without API keys
+
+If `FRED_API_KEY` is unset, the FRED source uses FRED's public CSV endpoint.
+If BLS refuses a request (keyless access has a small daily quota), CPI,
+unemployment and payrolls are pulled from their FRED mirrors (`CPIAUCSL`,
+`UNRATE`, `PAYEMS`).
+
 ## Tests
 
 ```bash
